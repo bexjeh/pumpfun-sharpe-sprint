@@ -10,9 +10,16 @@
 // no fixed take-profit and no fade exit (both cost money in backtests: the
 // fade exit cut winners mid-pullback, a fixed cap clipped the fat tail) —
 // winners ride a tight 5% trailing stop, losers are cut at -10%, and no
-// position is held past 1500 slots. Stakes are small (0.10 SOL per coin)
-// with pyramid adds into strength, so one bad coin cannot hurt, and
-// turnover is fast so the 20-coin guardrail is cleared early.
+// position is held past 1500 slots. That backtest was trade-by-trade; the
+// real harness decides once per batch and fills 2 slots later, and a whole
+// rug cascade can land inside one slot (price -83% in a single slot on the
+// dev window) — a trailing stop can only sell after the cascade, at the
+// post-cascade price. So this version banks winners with a fixed +15%
+// take-profit instead: a coin that runs +15% is sold before it can rug,
+// losers are cut at -8%, and no position is held past 1500 slots. Stakes
+// are small (0.10 SOL per coin) with pyramid adds into strength, so one
+// bad coin cannot hurt, and turnover is fast so the 20-coin guardrail is
+// cleared early.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -45,10 +52,10 @@ const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
 const ADD_STEP_BPS = 500; // add only when price is +5% over the last buy.
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const TP_BPS = 100000; // no fixed take-profit: the trailing stop lets winners run.
-const SL_BPS = 1000; // stop loss at -10% under cost.
-const TRAIL_ARM_BPS = 500; // trailing stop arms at +5%.
-const TRAIL_BPS = 500; // ...and exits on a 5% fall from the best value.
+const TP_BPS = 1500; // fixed take-profit at +15%: bank winners before a rug.
+const SL_BPS = 800; // stop loss at -8% under cost.
+const TRAIL_ARM_BPS = 100000; // trailing stop off: a fixed TP banks faster than a trail.
+const TRAIL_BPS = 500; // (unused while the trail never arms)
 const MAX_HOLD = 1500; // slots: never hold longer than this.
 const STALE_SLOTS = 400; // exit when no trade hit the coin for this long.
 
