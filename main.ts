@@ -44,6 +44,10 @@ const MIN_REAL_SOL = 1_000_000_000n; // 1 SOL of real reserve at entry.
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
 const MIN_TRADES = 5;
 const MIN_BUYERS = 3; // distinct non-creator buyers before entry.
+const MIN_SELL_LAMPORTS = 500_000_000n; // 0.50 SOL sold before entry: a coin
+// nobody has ever sold is a pump whose dump is still ahead of it — on the
+// dev window the worst rug victims had ~0.3 SOL of lifetime sells at entry
+// versus ~2 SOL for the winners.
 const MIN_NET_FLOW = 50_000_000n; // 0.05 SOL net buys over the flow window.
 const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
 const MIN_PRICE_UP_BPS = 300; // price at least +3% over the window start.
@@ -77,6 +81,7 @@ interface Coin {
   recent: Tick[];
   trades: number;
   lastTradeSlot: number;
+  soldLamports: bigint; // lifetime SOL sold on this curve before now.
   buysSent: number;
   spentSent: bigint;
   lastBuyVq: bigint;
@@ -123,6 +128,7 @@ function coinOf(mint: Pubkey): Coin {
       recent: [],
       trades: 0,
       lastTradeSlot: -1,
+      soldLamports: 0n,
       buysSent: 0,
       spentSent: 0n,
       lastBuyVq: 0n,
@@ -220,8 +226,9 @@ await runBot({
         c.recent.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: price(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)) });
         if (e.is_buy) {
           if (e.user !== c.creator) c.buyers.add(e.user);
-        } else if (e.user === c.creator) {
-          c.devSold = true;
+        } else {
+          c.soldLamports += sol;
+          if (e.user === c.creator) c.devSold = true;
         }
         traded.add(e.mint);
       } else {
@@ -327,6 +334,7 @@ await runBot({
       if (rq < MIN_REAL_SOL || rq > MAX_REAL_SOL) continue;
       if (c.trades < MIN_TRADES || c.buyers.size < MIN_BUYERS) continue;
       if (c.devSold) continue;
+      if (c.soldLamports < MIN_SELL_LAMPORTS) continue;
       const fl = flow(c, now);
       if (fl.net < MIN_NET_FLOW || fl.buyers < MIN_BUYERS) continue;
       if (!entrySignal(c, now)) continue;
