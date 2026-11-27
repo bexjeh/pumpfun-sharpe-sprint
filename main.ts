@@ -1,13 +1,14 @@
 // Pump.fun Sharpe Sprint — steady momentum scalper.
 //
 // Goal is hourly Sharpe, not max PnL: many small, quick, diversified round
-// trips with tight exits beat one moonshot. The bot watches every new
-// bonding curve from its CreateEvent, buys only launches that show genuine
-// distributed buy pressure (several distinct buyers, positive net SOL flow,
-// a modest run-up, creator still holding), then exits fast on a small
-// take-profit, a tight stop-loss, a trailing stop, a short max hold, or a
-// creator sell. Stakes are small (0.06 SOL per coin) so one bad coin cannot
-// hurt, and turnover is fast so the 20-coin guardrail is cleared early.
+// trips with tight exits beat one moonshot. The bot watches every bonding
+// curve from its CreateEvent but only buys once a launch has survived and
+// proven itself: mature (hundreds of slots old), rising over a 60-slot
+// window, sitting near its window high, with real SOL still flowing in from
+// many distinct buyers and the creator still holding. Fresh launches are
+// mostly dumps, so early sniping loses; proven momentum wins. Stakes are
+// small (0.10 SOL per coin) so one bad coin cannot hurt, and turnover is
+// fast so the 20-coin guardrail is cleared early.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -22,36 +23,40 @@ const FEE_BPS = 125n; // protocol 95 + creator 30 bps, charged on every curve tr
 const BPS = 10_000n;
 
 // ---- tunables (SOL unless noted) ----
-const STAKE_LAMPORTS = 60_000_000n; // 0.06 SOL per coin, all-in.
+const STAKE_LAMPORTS = 100_000_000n; // 0.10 SOL per coin, all-in.
 const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL: the round-trip guardrail floor.
-const ADD_LAMPORTS = 20_000_000n; // 0.02 SOL per pyramid add.
+const ADD_LAMPORTS = 50_000_000n; // 0.05 SOL per pyramid add.
 const MAX_ADDS = 2;
-const MIN_AGE = 2; // slots since CreateEvent before an entry may be decided.
-const MAX_AGE = 60; // entries only on young launches.
-const MIN_REAL_SOL = 1_000_000_000n; // 1 SOL of real reserve at entry.
-const MAX_REAL_SOL = 40_000_000_000n; // 40 SOL: beyond this the launch already ran.
-const MIN_TRADES = 4;
-const MIN_BUYERS = 3; // distinct non-creator buyers before entry.
-const MIN_NET_FLOW = 20_000_000n; // 0.02 SOL net buys over the flow window.
-const FLOW_WINDOW = 25; // slots of tape the entry signal reads.
-const MIN_RUNUP_BPS = 100; // price at least +1% over the create price.
-const MAX_RUNUP_BPS = 6000; // at most +60%: skip coins that already mooned.
+const MIN_AGE = 300; // slots since CreateEvent: fresh launches are mostly dumps.
+const MAX_AGE = 20000; // entries only while the launch is still young enough to run.
+const MIN_REAL_SOL = 2_000_000_000n; // 2 SOL of real reserve at entry.
+const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
+const MIN_TRADES = 8;
+const MIN_BUYERS = 5; // distinct non-creator buyers before entry.
+const MIN_NET_FLOW = 500_000_000n; // 0.50 SOL net buys over the flow window.
+const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
+const MIN_PRICE_UP_BPS = 800; // price at least +8% over the window start.
+const NEAR_HIGH_BPS = 9700; // price at least 97% of the window high.
 const MAX_SINGLE_SELL = 200_000_000n; // 0.20 SOL: one big dump kills the entry.
+const MAX_RUNUP_BPS = 30000; // at most +300% over the create price.
 const ADD_STEP_BPS = 500; // add only when price is +5% over the last buy.
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const TP_BPS = 1800; // take profit at +18% over cost.
-const SL_BPS = 1200; // stop loss at -12% under cost.
-const TRAIL_ARM_BPS = 800; // trailing stop arms at +8%.
-const TRAIL_BPS = 800; // ...and exits on an 8% fall from the best value.
-const MAX_HOLD = 900; // slots: never hold longer than this.
+const TP_BPS = 2000; // take profit at +20% over cost.
+const SL_BPS = 1000; // stop loss at -10% under cost.
+const TRAIL_ARM_BPS = 1000; // trailing stop arms at +10%.
+const TRAIL_BPS = 1000; // ...and exits on a 10% fall from the best value.
+const MAX_HOLD = 1500; // slots: never hold longer than this.
 const STALE_SLOTS = 400; // exit when no trade hit the coin for this long.
+const FADE_WINDOW = 15; // slots for the fade exit.
+const FADE_NET = -50_000_000n; // exit when net flow over FADE_WINDOW is below this.
 
 interface Tick {
   slot: number;
   buy: boolean;
   sol: bigint;
   user: Pubkey;
+  price: number;
 }
 
 interface Coin {
@@ -124,15 +129,14 @@ function coinOf(mint: Pubkey): Coin {
   return c;
 }
 
-/** Net SOL flow and distinct buyers over the last FLOW_WINDOW slots. */
-function flow(c: Coin, now: number): { net: bigint; buyers: number } {
-  const from = now - FLOW_WINDOW;
-  let drop = 0;
-  while (drop < c.recent.length && c.recent[drop]!.slot <= from) drop++;
-  if (drop > 0) c.recent.splice(0, drop);
+/** Net SOL flow and distinct buyers over the last `w` slots. */
+function flowWindowed(c: Coin, now: number, w: number): { net: bigint; buyers: number } {
+  const from = now - w;
   let net = 0n;
   const buyers = new Set<Pubkey>();
-  for (const t of c.recent) {
+  for (let i = c.recent.length - 1; i >= 0; i--) {
+    const t = c.recent[i]!;
+    if (t.slot <= from) break;
     if (t.buy) {
       net += t.sol;
       if (t.user !== c.creator) buyers.add(t.user);
@@ -141,6 +145,35 @@ function flow(c: Coin, now: number): { net: bigint; buyers: number } {
     }
   }
   return { net, buyers: buyers.size };
+}
+
+/** Net SOL flow and distinct buyers over the entry window; also prunes old ticks. */
+function flow(c: Coin, now: number): { net: bigint; buyers: number } {
+  const from = now - FLOW_WINDOW;
+  let drop = 0;
+  while (drop < c.recent.length && c.recent[drop]!.slot <= from) drop++;
+  if (drop > 0) c.recent.splice(0, drop);
+  return flowWindowed(c, now, FLOW_WINDOW);
+}
+
+/**
+ * Momentum entry signal: the coin rose over the window, sits near its
+ * window high, and real SOL is still flowing in from many buyers.
+ */
+function entrySignal(c: Coin, now: number): boolean {
+  if (c.recent.length < MIN_TRADES) return false;
+  let startPrice = -1;
+  let high = 0;
+  let last = 0;
+  for (const t of c.recent) {
+    if (startPrice < 0) startPrice = t.price;
+    if (t.price > high) high = t.price;
+    last = t.price;
+  }
+  if (startPrice <= 0 || last <= 0 || high <= 0) return false;
+  if ((last / startPrice - 1) * 10_000 < MIN_PRICE_UP_BPS) return false;
+  if (last < high * (NEAR_HIGH_BPS / 10_000)) return false;
+  return true;
 }
 
 await runBot({
@@ -178,7 +211,7 @@ await runBot({
         const sol = BigInt(e.sol_amount);
         c.trades++;
         c.lastTradeSlot = e.slot;
-        c.recent.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user });
+        c.recent.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: price(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)) });
         if (e.is_buy) {
           if (e.user !== c.creator) c.buyers.add(e.user);
         } else {
@@ -238,6 +271,7 @@ await runBot({
       if (!exit && c !== undefined) {
         if (c.devSold && !h.devSoldAtOpen) exit = true;
         if (now - c.lastTradeSlot >= STALE_SLOTS) exit = true;
+        if (!exit && flowWindowed(c, now, FADE_WINDOW).net < FADE_NET) exit = true;
       }
       if (!exit) continue;
       orders.push({ side: "sell", mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
@@ -291,11 +325,12 @@ await runBot({
       if (c.devSold || c.maxSell >= MAX_SINGLE_SELL) continue;
       const fl = flow(c, now);
       if (fl.net < MIN_NET_FLOW || fl.buyers < MIN_BUYERS) continue;
+      if (!entrySignal(c, now)) continue;
       const p0 = price(c.vq0, c.vt0);
       const pNow = price(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       if (p0 <= 0 || pNow <= 0) continue;
-      const runupBps = Math.floor(((pNow / p0 - 1) * 10_000));
-      if (runupBps < MIN_RUNUP_BPS || runupBps > MAX_RUNUP_BPS) continue;
+      const runupBps = Math.floor((pNow / p0 - 1) * 10_000);
+      if (runupBps > MAX_RUNUP_BPS) continue;
       const maxBuy = state.maxBuyLamports(mint);
       const amount = STAKE_LAMPORTS < maxBuy ? STAKE_LAMPORTS : maxBuy;
       if (amount < MIN_BUY_LAMPORTS || free < amount + tx) continue;
