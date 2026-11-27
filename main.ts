@@ -3,12 +3,16 @@
 // Goal is hourly Sharpe, not max PnL: many small, quick, diversified round
 // trips with tight exits beat one moonshot. The bot watches every bonding
 // curve from its CreateEvent but only buys once a launch has survived and
-// proven itself: mature (hundreds of slots old), rising over a 60-slot
-// window, sitting near its window high, with real SOL still flowing in from
-// many distinct buyers and the creator still holding. Fresh launches are
-// mostly dumps, so early sniping loses; proven momentum wins. Stakes are
-// small (0.10 SOL per coin) so one bad coin cannot hurt, and turnover is
-// fast so the 20-coin guardrail is cleared early.
+// proven itself: at least 20 slots old, rising over a 60-slot window,
+// sitting near its window high, with real SOL still flowing in from several
+// distinct buyers and the creator still holding. Launches younger than that
+// are mostly dumps, so early sniping loses; proven momentum wins. There is
+// no fixed take-profit and no fade exit (both cost money in backtests: the
+// fade exit cut winners mid-pullback, a fixed cap clipped the fat tail) —
+// winners ride a tight 5% trailing stop, losers are cut at -10%, and no
+// position is held past 1500 slots. Stakes are small (0.10 SOL per coin)
+// with pyramid adds into strength, so one bad coin cannot hurt, and
+// turnover is fast so the 20-coin guardrail is cleared early.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -27,29 +31,26 @@ const STAKE_LAMPORTS = 100_000_000n; // 0.10 SOL per coin, all-in.
 const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL: the round-trip guardrail floor.
 const ADD_LAMPORTS = 50_000_000n; // 0.05 SOL per pyramid add.
 const MAX_ADDS = 2;
-const MIN_AGE = 300; // slots since CreateEvent: fresh launches are mostly dumps.
+const MIN_AGE = 20; // slots since CreateEvent: younger launches are mostly dumps.
 const MAX_AGE = 20000; // entries only while the launch is still young enough to run.
-const MIN_REAL_SOL = 2_000_000_000n; // 2 SOL of real reserve at entry.
+const MIN_REAL_SOL = 1_000_000_000n; // 1 SOL of real reserve at entry.
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
-const MIN_TRADES = 8;
-const MIN_BUYERS = 5; // distinct non-creator buyers before entry.
-const MIN_NET_FLOW = 500_000_000n; // 0.50 SOL net buys over the flow window.
+const MIN_TRADES = 5;
+const MIN_BUYERS = 3; // distinct non-creator buyers before entry.
+const MIN_NET_FLOW = 50_000_000n; // 0.05 SOL net buys over the flow window.
 const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
-const MIN_PRICE_UP_BPS = 800; // price at least +8% over the window start.
-const NEAR_HIGH_BPS = 9700; // price at least 97% of the window high.
-const MAX_SINGLE_SELL = 200_000_000n; // 0.20 SOL: one big dump kills the entry.
-const MAX_RUNUP_BPS = 30000; // at most +300% over the create price.
+const MIN_PRICE_UP_BPS = 300; // price at least +3% over the window start.
+const NEAR_HIGH_BPS = 9500; // price at least 95% of the window high.
+const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
 const ADD_STEP_BPS = 500; // add only when price is +5% over the last buy.
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const TP_BPS = 2000; // take profit at +20% over cost.
+const TP_BPS = 100000; // no fixed take-profit: the trailing stop lets winners run.
 const SL_BPS = 1000; // stop loss at -10% under cost.
-const TRAIL_ARM_BPS = 1000; // trailing stop arms at +10%.
-const TRAIL_BPS = 1000; // ...and exits on a 10% fall from the best value.
+const TRAIL_ARM_BPS = 500; // trailing stop arms at +5%.
+const TRAIL_BPS = 500; // ...and exits on a 5% fall from the best value.
 const MAX_HOLD = 1500; // slots: never hold longer than this.
 const STALE_SLOTS = 400; // exit when no trade hit the coin for this long.
-const FADE_WINDOW = 15; // slots for the fade exit.
-const FADE_NET = -50_000_000n; // exit when net flow over FADE_WINDOW is below this.
 
 interface Tick {
   slot: number;
@@ -69,7 +70,6 @@ interface Coin {
   recent: Tick[];
   trades: number;
   lastTradeSlot: number;
-  maxSell: bigint;
   buysSent: number;
   spentSent: bigint;
   lastBuyVq: bigint;
@@ -116,7 +116,6 @@ function coinOf(mint: Pubkey): Coin {
       recent: [],
       trades: 0,
       lastTradeSlot: -1,
-      maxSell: 0n,
       buysSent: 0,
       spentSent: 0n,
       lastBuyVq: 0n,
@@ -214,9 +213,8 @@ await runBot({
         c.recent.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: price(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)) });
         if (e.is_buy) {
           if (e.user !== c.creator) c.buyers.add(e.user);
-        } else {
-          if (e.user === c.creator) c.devSold = true;
-          else if (sol > c.maxSell) c.maxSell = sol;
+        } else if (e.user === c.creator) {
+          c.devSold = true;
         }
         traded.add(e.mint);
       } else {
@@ -271,7 +269,6 @@ await runBot({
       if (!exit && c !== undefined) {
         if (c.devSold && !h.devSoldAtOpen) exit = true;
         if (now - c.lastTradeSlot >= STALE_SLOTS) exit = true;
-        if (!exit && flowWindowed(c, now, FADE_WINDOW).net < FADE_NET) exit = true;
       }
       if (!exit) continue;
       orders.push({ side: "sell", mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
@@ -322,7 +319,7 @@ await runBot({
       const rq = curve.real_quote_reserves;
       if (rq < MIN_REAL_SOL || rq > MAX_REAL_SOL) continue;
       if (c.trades < MIN_TRADES || c.buyers.size < MIN_BUYERS) continue;
-      if (c.devSold || c.maxSell >= MAX_SINGLE_SELL) continue;
+      if (c.devSold) continue;
       const fl = flow(c, now);
       if (fl.net < MIN_NET_FLOW || fl.buyers < MIN_BUYERS) continue;
       if (!entrySignal(c, now)) continue;
