@@ -10,14 +10,14 @@
 // still holding, and — the sharpest filter — the creator having NEVER bought
 // their own coin. On the dev window, launches whose creator bought them dump
 // (creator-pumped coins); launches with purely organic demand are the ones
-// that run. Exits are asymmetric by design: a tight -3% stop-loss (losers
-// are cut fast) and a wide +30% take-profit (winners on this data run far).
-// No pyramid adds, no trailing stop, no fade exit: one clean buy per coin,
-// one clean exit. The harness decides once per batch and fills 2 slots
-// later, and a whole rug cascade can land inside one slot, so exits are
-// judged on batch closes, not on intra-slot prints. Stakes are small
-// (0.10 SOL per coin) so one bad coin cannot hurt, and turnover is fast so
-// the 20-coin guardrail is cleared.
+// that run. Exits are asymmetric by design: a near-breakeven -3% stop-loss
+// (losers are cut the moment they retrace to entry) and a wide +35%
+// take-profit (winners on this data run far). No pyramid adds, no trailing
+// stop, no fade exit: one clean buy per coin, one clean exit. The harness
+// decides once per batch and fills 2 slots later, and a whole rug cascade
+// can land inside one slot, so exits are judged on batch closes, not on
+// intra-slot prints. Stakes are small (0.10 SOL per coin) so one bad coin
+// cannot hurt, and turnover is fast so the 20-coin guardrail is cleared.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -57,8 +57,9 @@ const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
 const ADD_STEP_BPS = 500; // (unused while adds are off)
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const TP_BPS = 3000; // take profit at +30%: winners on this data run far.
-const SL_BPS = 300; // stop loss at -3% under cost: losers are cut fast.
+const TP_BPS = 3500; // take profit at +35% of cost: winners on this data run far.
+const SL_BPS = 300; // stop loss at -3% of cost: with ~2.7% round-trip fees this
+// is a near-breakeven stop — positions are cut the moment they retrace to entry.
 const TRAIL_ARM_BPS = 100000; // trailing stop off.
 const TRAIL_BPS = 500; // (unused while the trail never arms)
 const MAX_HOLD = 1500; // slots: never hold longer than this.
@@ -94,8 +95,7 @@ interface Coin {
 
 interface Held {
   openedSlot: number;
-  entryPrice: number; // curve price (vq/vt) when the position first appeared.
-  best: number; // best price ratio (current price / entry price) seen so far.
+  best: bigint; // best after-fee sell value seen so far (for the trailing stop).
   devSoldAtOpen: boolean;
 }
 
@@ -272,21 +272,23 @@ await runBot({
       const vt = mk ? mk.vt : curve.virtual_token_reserves;
       let h = held.get(mint);
       if (h === undefined) {
-        h = { openedSlot: now, entryPrice: price(vq, vt), best: 1, devSoldAtOpen: coins.get(mint)?.devSold ?? false };
+        h = { openedSlot: now, best: 0n, devSoldAtOpen: coins.get(mint)?.devSold ?? false };
         held.set(mint, h);
       }
-      // Exits are judged on the PRICE ratio, not on value-vs-cost: value
-      // already carries both 1.25% curve fees plus the tx fee, so a
-      // value-based -3% stop is really a -1.7% price stop and a value-based
-      // +30% TP is really a +32.7% price TP. Price ratios keep the intended
-      // -3% / +30% triggers exact (fees are a flat drag on the outcome).
-      const pNow = price(vq, vt);
-      const ratio = h.entryPrice > 0 ? pNow / h.entryPrice : 1;
-      if (ratio > h.best) h.best = ratio;
+      // Exits are judged on after-fee VALUE versus cost. That makes the
+      // -3% stop a near-breakeven stop (fees alone cost ~2.7% of the stake,
+      // so the stop only fires on a real ~-0.3% price dip), while the +35%
+      // take-profit needs a ~+38% price move. The asymmetry is deliberate:
+      // positions are cut the moment they retrace to entry, and winners run
+      // far before being banked.
+      const value = sellValue(pos.token_amount, vq, vt) - tx;
+      const basis = pos.cost_lamports;
+      if (basis <= 0n) continue;
+      if (value > h.best) h.best = value;
       let exit = false;
-      if (ratio >= 1 + TP_BPS / 10_000) exit = true;
-      if (ratio <= 1 - SL_BPS / 10_000) exit = true;
-      if (!exit && h.best >= 1 + TRAIL_ARM_BPS / 10_000 && ratio <= h.best * (1 - TRAIL_BPS / 10_000)) exit = true;
+      if (value * BPS >= basis * (BPS + BigInt(TP_BPS))) exit = true;
+      if (value * BPS <= basis * (BPS - BigInt(SL_BPS))) exit = true;
+      if (!exit && h.best * BPS >= basis * (BPS + BigInt(TRAIL_ARM_BPS)) && value * BPS <= h.best * (BPS - BigInt(TRAIL_BPS))) exit = true;
       if (!exit && now - h.openedSlot >= MAX_HOLD) exit = true;
       const c = coins.get(mint);
       if (!exit && c !== undefined) {
