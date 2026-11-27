@@ -3,20 +3,21 @@
 // Goal is hourly Sharpe, not max PnL: many small, quick, diversified round
 // trips with tight exits beat one moonshot. The bot watches every bonding
 // curve from its CreateEvent but only buys once a launch has survived and
-// proven itself: at least 100 slots old, rising over a 60-slot window,
-// sitting near its window high, with at least 1 SOL of net buy flow in the
-// window from several distinct buyers, at least 0.5 SOL of lifetime selling
-// (two-way flow: a coin nobody has ever sold is a pump whose dump is still
-// ahead), and the creator still holding. Launches younger than that are
-// mostly dumps, so early sniping loses; proven momentum wins. Exits are
-// asymmetric by design: a tight -5% stop-loss (losers are cut fast) and a
-// wide +30% take-profit (winners on this data run far — median max run-up
-// after entry is +13%, the top quartile +45%). No pyramid adds, no trailing
-// stop, no fade exit: one clean buy per coin, one clean exit. The harness
-// decides once per batch and fills 2 slots later, and a whole rug cascade
-// can land inside one slot, so exits are judged on batch closes, not on
-// intra-slot prints. Stakes are small (0.10 SOL per coin) so one bad coin
-// cannot hurt, and turnover is fast so the 20-coin guardrail is cleared.
+// proven itself: at least 100 slots old, liquid (20+ SOL real reserve),
+// rising +8% or more over a 60-slot window, sitting near its window high,
+// with at least 1 SOL of net buy flow in the window from several distinct
+// buyers, at least 0.5 SOL of lifetime selling (two-way flow), the creator
+// still holding, and — the sharpest filter — the creator having NEVER bought
+// their own coin. On the dev window, launches whose creator bought them dump
+// (creator-pumped coins); launches with purely organic demand are the ones
+// that run. Exits are asymmetric by design: a tight -3% stop-loss (losers
+// are cut fast) and a wide +30% take-profit (winners on this data run far).
+// No pyramid adds, no trailing stop, no fade exit: one clean buy per coin,
+// one clean exit. The harness decides once per batch and fills 2 slots
+// later, and a whole rug cascade can land inside one slot, so exits are
+// judged on batch closes, not on intra-slot prints. Stakes are small
+// (0.10 SOL per coin) so one bad coin cannot hurt, and turnover is fast so
+// the 20-coin guardrail is cleared.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -37,7 +38,9 @@ const ADD_LAMPORTS = 50_000_000n; // (unused: adds are off in this version)
 const MAX_ADDS = 0; // no pyramid adds: one buy per coin, clean cost basis.
 const MIN_AGE = 100; // slots since CreateEvent: only proven launches.
 const MAX_AGE = 20000; // entries only while the launch is still young enough to run.
-const MIN_REAL_SOL = 1_000_000_000n; // 1 SOL of real reserve at entry.
+const MIN_REAL_SOL = 20_000_000_000n; // 20 SOL of real reserve at entry: only
+// liquid launches, where a 0.10 SOL buy barely moves the price and batch-end
+// prices track the tape (thin curves rug inside a single slot).
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
 const MIN_TRADES = 5;
 const MIN_BUYERS = 3; // distinct non-creator buyers before entry.
@@ -48,14 +51,14 @@ const MIN_SELL_LAMPORTS = 500_000_000n; // 0.50 SOL sold before entry: a coin
 const MIN_NET_FLOW = 1_000_000_000n; // 1.00 SOL net buys over the flow window:
 // only launches with serious sustained inflow qualify.
 const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
-const MIN_PRICE_UP_BPS = 300; // price at least +3% over the window start.
-const NEAR_HIGH_BPS = 9500; // price at least 95% of the window high.
+const MIN_PRICE_UP_BPS = 800; // price at least +8% over the window start.
+const NEAR_HIGH_BPS = 9000; // price at least 90% of the window high.
 const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
 const ADD_STEP_BPS = 500; // (unused while adds are off)
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
 const TP_BPS = 3000; // take profit at +30%: winners on this data run far.
-const SL_BPS = 500; // stop loss at -5% under cost: losers are cut fast.
+const SL_BPS = 300; // stop loss at -3% under cost: losers are cut fast.
 const TRAIL_ARM_BPS = 100000; // trailing stop off.
 const TRAIL_BPS = 500; // (unused while the trail never arms)
 const MAX_HOLD = 1500; // slots: never hold longer than this.
@@ -75,6 +78,7 @@ interface Coin {
   vq0: bigint;
   vt0: bigint;
   devSold: boolean;
+  devBuyLamports: bigint; // lifetime SOL the creator bought on this curve.
   buyers: Set<Pubkey>;
   recent: Tick[];
   trades: number;
@@ -122,6 +126,7 @@ function coinOf(mint: Pubkey): Coin {
       vq0: 0n,
       vt0: 1n,
       devSold: false,
+      devBuyLamports: 0n,
       buyers: new Set(),
       recent: [],
       trades: 0,
@@ -224,6 +229,7 @@ await runBot({
         c.recent.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: price(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)) });
         if (e.is_buy) {
           if (e.user !== c.creator) c.buyers.add(e.user);
+          else c.devBuyLamports += sol;
         } else {
           c.soldLamports += sol;
           if (e.user === c.creator) c.devSold = true;
@@ -332,6 +338,7 @@ await runBot({
       if (rq < MIN_REAL_SOL || rq > MAX_REAL_SOL) continue;
       if (c.trades < MIN_TRADES || c.buyers.size < MIN_BUYERS) continue;
       if (c.devSold) continue;
+      if (c.devBuyLamports > 0n) continue; // creator never bought: organic demand only.
       if (c.soldLamports < MIN_SELL_LAMPORTS) continue;
       const fl = flow(c, now);
       if (fl.net < MIN_NET_FLOW || fl.buyers < MIN_BUYERS) continue;
