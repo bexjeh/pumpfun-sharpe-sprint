@@ -3,21 +3,24 @@
 // Goal is hourly Sharpe, not max PnL: many small, quick, diversified round
 // trips with tight exits beat one moonshot. The bot watches every bonding
 // curve from its CreateEvent but only buys once a launch has survived and
-// proven itself: at least 100 slots old, liquid (20+ SOL real reserve),
-// rising +8% or more over a 60-slot window, sitting near its window high,
-// with at least 1 SOL of net buy flow in the window from several distinct
-// buyers, at least 0.5 SOL of lifetime selling (two-way flow), the creator
-// still holding, and — the sharpest filter — the creator having NEVER bought
-// their own coin. On the dev window, launches whose creator bought them dump
-// (creator-pumped coins); launches with purely organic demand are the ones
-// that run. Exits are asymmetric by design: a near-breakeven -3% stop-loss
-// (losers are cut the moment they retrace to entry) and a wide +35%
-// take-profit (winners on this data run far). No pyramid adds, no trailing
-// stop, no fade exit: one clean buy per coin, one clean exit. The harness
-// decides once per batch and fills 2 slots later, and a whole rug cascade
-// can land inside one slot, so exits are judged on batch closes, not on
-// intra-slot prints. Stakes are small (0.10 SOL per coin) so one bad coin
-// cannot hurt, and turnover is fast so the 20-coin guardrail is cleared.
+// proven itself: at least 100 slots old, liquid (15+ SOL real reserve),
+// up +8% or more over a 60-slot window, with at least 1 SOL of net buy flow
+// in the window from several distinct buyers, at least 0.5 SOL of lifetime
+// selling (two-way flow), the creator still holding, and — the sharpest
+// filter — the creator having NEVER bought their own coin (creator-pumped
+// launches dump; purely organic demand runs). The entry itself is a DIP
+// entry, not a momentum chase: the price must have pulled back to at most
+// 92% of its window high, and the most recent trade must be a buy (demand
+// resuming). Chasing the top of a spike loses on this data — the spike
+// retraces and the stop fires — while buying the pullback as buyers step
+// back in wins. Exits are asymmetric by design: a near-breakeven -3%
+// stop-loss (losers are cut the moment they retrace to entry) and a wide
+// +50% take-profit (dip entries run far when they run). No pyramid adds, no
+// trailing stop, no fade exit: one clean buy per coin, one clean exit. The
+// harness decides once per batch and fills 2 slots later, and a whole rug
+// cascade can land inside one slot, so exits are judged on batch closes,
+// not on intra-slot prints. Stakes are small (0.10 SOL per coin) so one bad
+// coin cannot hurt, and turnover is fast so the 20-coin guardrail is cleared.
 //
 // Protocol: the harness sends a hello, then one batch per slot, then done;
 // the bot answers each batch with one reply carrying its orders. All money
@@ -38,7 +41,7 @@ const ADD_LAMPORTS = 50_000_000n; // (unused: adds are off in this version)
 const MAX_ADDS = 0; // no pyramid adds: one buy per coin, clean cost basis.
 const MIN_AGE = 100; // slots since CreateEvent: only proven launches.
 const MAX_AGE = 20000; // entries only while the launch is still young enough to run.
-const MIN_REAL_SOL = 20_000_000_000n; // 20 SOL of real reserve at entry: only
+const MIN_REAL_SOL = 15_000_000_000n; // 15 SOL of real reserve at entry: only
 // liquid launches, where a 0.10 SOL buy barely moves the price and batch-end
 // prices track the tape (thin curves rug inside a single slot).
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
@@ -52,12 +55,14 @@ const MIN_NET_FLOW = 1_000_000_000n; // 1.00 SOL net buys over the flow window:
 // only launches with serious sustained inflow qualify.
 const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
 const MIN_PRICE_UP_BPS = 800; // price at least +8% over the window start.
-const NEAR_HIGH_BPS = 9000; // price at least 90% of the window high.
+const DIP_HI_BPS = 9200; // entry only after a pullback: price at most 92% of the
+// window high. Buying the top of a spike loses; buying the dip as demand
+// resumes wins on this data.
 const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
 const ADD_STEP_BPS = 500; // (unused while adds are off)
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const TP_BPS = 3500; // take profit at +35% of cost: winners on this data run far.
+const TP_BPS = 5000; // take profit at +50% of cost: dip entries run far when they run.
 const SL_BPS = 300; // stop loss at -3% of cost: with ~2.7% round-trip fees this
 // is a near-breakeven stop — positions are cut the moment they retrace to entry.
 const TRAIL_ARM_BPS = 100000; // trailing stop off.
@@ -181,14 +186,21 @@ function entrySignal(c: Coin, now: number): boolean {
   let startPrice = -1;
   let high = 0;
   let last = 0;
+  let lastBuy = false;
   for (const t of c.recent) {
     if (startPrice < 0) startPrice = t.price;
     if (t.price > high) high = t.price;
     last = t.price;
+    lastBuy = t.buy;
   }
   if (startPrice <= 0 || last <= 0 || high <= 0) return false;
   if ((last / startPrice - 1) * 10_000 < MIN_PRICE_UP_BPS) return false;
-  if (last < high * (NEAR_HIGH_BPS / 10_000)) return false;
+  // Dip entry: the launch ran up (+8% over the window) but has pulled back
+  // to at most 92% of its window high, and the most recent trade is a buy
+  // (demand resuming). Chasing the top of a spike loses on this data;
+  // buying the pullback as buyers step back in wins.
+  if (last > high * (DIP_HI_BPS / 10_000)) return false;
+  if (!lastBuy) return false;
   return true;
 }
 
