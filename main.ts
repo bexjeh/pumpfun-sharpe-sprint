@@ -55,7 +55,7 @@ const MIN_NET_FLOW = 1_000_000_000n; // 1.00 SOL net buys over the flow window:
 // only launches with serious sustained inflow qualify.
 const FLOW_WINDOW = 60; // slots of tape the entry signal reads.
 const MIN_PRICE_UP_BPS = 800; // price at least +8% over the window start.
-const DIP_HI_BPS = 9200; // entry only after a pullback: price at most 92% of the
+const DIP_HI_BPS = 9400; // entry only after a pullback: price at most 94% of the
 // window high. Buying the top of a spike loses; buying the dip as demand
 // resumes wins on this data.
 const MAX_RUNUP_BPS = 100000; // at most +1000% over the create price.
