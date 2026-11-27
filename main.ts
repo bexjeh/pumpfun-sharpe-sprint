@@ -94,7 +94,8 @@ interface Coin {
 
 interface Held {
   openedSlot: number;
-  best: bigint;
+  entryPrice: number; // curve price (vq/vt) when the position first appeared.
+  best: number; // best price ratio (current price / entry price) seen so far.
   devSoldAtOpen: boolean;
 }
 
@@ -271,17 +272,21 @@ await runBot({
       const vt = mk ? mk.vt : curve.virtual_token_reserves;
       let h = held.get(mint);
       if (h === undefined) {
-        h = { openedSlot: now, best: 0n, devSoldAtOpen: coins.get(mint)?.devSold ?? false };
+        h = { openedSlot: now, entryPrice: price(vq, vt), best: 1, devSoldAtOpen: coins.get(mint)?.devSold ?? false };
         held.set(mint, h);
       }
-      const value = sellValue(pos.token_amount, vq, vt) - tx;
-      const basis = pos.cost_lamports;
-      if (basis <= 0n) continue;
-      if (value > h.best) h.best = value;
+      // Exits are judged on the PRICE ratio, not on value-vs-cost: value
+      // already carries both 1.25% curve fees plus the tx fee, so a
+      // value-based -3% stop is really a -1.7% price stop and a value-based
+      // +30% TP is really a +32.7% price TP. Price ratios keep the intended
+      // -3% / +30% triggers exact (fees are a flat drag on the outcome).
+      const pNow = price(vq, vt);
+      const ratio = h.entryPrice > 0 ? pNow / h.entryPrice : 1;
+      if (ratio > h.best) h.best = ratio;
       let exit = false;
-      if (value * BPS >= basis * (BPS + BigInt(TP_BPS))) exit = true;
-      if (value * BPS <= basis * (BPS - BigInt(SL_BPS))) exit = true;
-      if (!exit && h.best * BPS >= basis * (BPS + BigInt(TRAIL_ARM_BPS)) && value * BPS <= h.best * (BPS - BigInt(TRAIL_BPS))) exit = true;
+      if (ratio >= 1 + TP_BPS / 10_000) exit = true;
+      if (ratio <= 1 - SL_BPS / 10_000) exit = true;
+      if (!exit && h.best >= 1 + TRAIL_ARM_BPS / 10_000 && ratio <= h.best * (1 - TRAIL_BPS / 10_000)) exit = true;
       if (!exit && now - h.openedSlot >= MAX_HOLD) exit = true;
       const c = coins.get(mint);
       if (!exit && c !== undefined) {
