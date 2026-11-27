@@ -41,7 +41,7 @@ const ADD_LAMPORTS = 50_000_000n; // (unused: adds are off in this version)
 const MAX_ADDS = 0; // no pyramid adds: one buy per coin, clean cost basis.
 const MIN_AGE = 100; // slots since CreateEvent: only proven launches.
 const MAX_AGE = 20000; // entries only while the launch is still young enough to run.
-const MIN_REAL_SOL = 15_000_000_000n; // 15 SOL of real reserve at entry: only
+const MIN_REAL_SOL = 10_000_000_000n; // 10 SOL of real reserve at entry: only
 // liquid launches, where a 0.10 SOL buy barely moves the price and batch-end
 // prices track the tape (thin curves rug inside a single slot).
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL: beyond this the launch already ran.
